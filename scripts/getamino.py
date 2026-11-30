@@ -29,6 +29,20 @@ The peptide builder depends on the row layout, which this script enforces:
   leaving atoms (OXT, HXT, and PRO's H) come last, because the builder
   skips them for interior residues
 
+The caps ACE (acetyl) and NME (N-methylamide) have no complete backbone, so
+they follow their own layout.  Their "backbone" atoms play these roles:
+
+- ACE rows are C, O, CH3, H1, H2, H3: C is the origin, O is placed from C,
+  CH3 from (C, O) and each methyl H from (CH3, C, O).  The CCD aldehyde H
+  is left out, because the carbonyl carbon bonds to the next residue's N.
+  CH3 takes the place of CA for the residue that follows
+- NME rows are N, C, HN1, H1, H2, H3: N is the origin, C (the methyl
+  carbon, which the CCD names "C") is placed from N, HN1 from (N, C) and
+  each methyl H from (C, N, HN1).  HN2 is left out, because the builder
+  places the amide H itself.  C takes the place of CA for the residue
+  that precedes it
+- ACE is only valid first in a sequence and NME only last
+
 Usage:
 
     python scripts/getamino.py              # regenerate amino/*.zmat
@@ -54,6 +68,33 @@ RESIDUES = [
     # alpha-aminoisobutyric acid
     "AIB",
 ]  # fmt: skip
+
+# terminal caps: the atoms to leave out, the row order, and the references
+# (RefA, RefB, RefC) of each row, in the layout documented above
+CAPS = {
+    "ACE": {
+        "omit": {"H"},
+        "rows": {
+            "C": (),
+            "O": ("C",),
+            "CH3": ("C", "O"),
+            "H1": ("CH3", "C", "O"),
+            "H2": ("CH3", "C", "O"),
+            "H3": ("CH3", "C", "O"),
+        },
+    },
+    "NME": {
+        "omit": {"HN2"},
+        "rows": {
+            "N": (),
+            "C": ("N",),
+            "HN1": ("N", "C"),
+            "H1": ("C", "N", "HN1"),
+            "H2": ("C", "N", "HN1"),
+            "H3": ("C", "N", "HN1"),
+        },
+    },
+}
 
 BACKBONE = ("N", "CA", "C", "O")
 # atoms the builder moves or drops, so nothing else may be placed from them
@@ -320,6 +361,41 @@ def build_zmatrix(code, ccd_dir):
     return zmat
 
 
+def build_cap_zmatrix(code, ccd_dir):
+    """Build the z-matrix of a terminal cap from its fixed layout."""
+    atoms, order, neighbors = read_component(code, ccd_dir)
+    spec = CAPS[code]
+    rows = list(spec["rows"])
+    expected = [n for n in order if n not in spec["omit"]]
+    if sorted(rows) != sorted(expected):
+        raise ValueError("%s atoms %s do not match the layout" % (code, expected))
+    xyz = {n: atoms[n]["xyz"] for n in rows}
+    index = {n: i + 1 for i, n in enumerate(rows)}
+
+    zmat = []
+    for name in rows:
+        refs = spec["rows"][name]
+        a, b, c = (list(refs) + [None, None, None])[:3]
+        length = bend = torsion = 0.0
+        if a:
+            length = distance(xyz[name], xyz[a])
+        if b:
+            bend = angle(xyz[name], xyz[a], xyz[b])
+        if c:
+            torsion = dihedral(xyz[name], xyz[a], xyz[b], xyz[c])
+        zmat.append(
+            {
+                "element": atoms[name]["element"],
+                "name": name,
+                "length": length,
+                "angle": bend,
+                "dihedral": torsion,
+                "refs": [index[r] if r else 0 for r in (a, b, c)],
+            }
+        )
+    return zmat
+
+
 def format_zmatrix(zmat):
     lines = []
     for row in zmat:
@@ -529,6 +605,51 @@ def check_zmatrix(code, zmat, ccd_dir, exact):
     return problems
 
 
+def check_cap_zmatrix(code, zmat, ccd_dir):
+    """Return a list of problems with one cap z-matrix."""
+    problems = []
+    spec = CAPS[code]
+    atoms, order, neighbors = read_component(code, ccd_dir)
+    names = [row["name"] for row in zmat]
+
+    if len(set(names)) != len(names):
+        problems.append("duplicate atom names")
+    expected = [n for n in order if n not in spec["omit"]]
+    for name in expected:
+        if name not in names:
+            problems.append("missing atom %s" % name)
+    for name in names:
+        if name in spec["omit"]:
+            problems.append("%s must be left out" % name)
+        elif name not in atoms:
+            problems.append("%s is not a CCD atom of %s" % (name, code))
+    if problems:
+        return problems
+
+    if names != list(spec["rows"]):
+        problems.append("rows must be %s, not %s" % (list(spec["rows"]), names))
+        return problems
+    for row in zmat:
+        name = row["name"]
+        if element_symbol(row["element"]) != atoms[name]["element"]:
+            problems.append("%s should be %s" % (name, atoms[name]["element"]))
+        got = tuple(names[r - 1] for r in row["refs"] if r)
+        if got != spec["rows"][name]:
+            problems.append("%s must be placed from %s" % (name, spec["rows"][name]))
+
+    # every distance between the kept atoms must match the CCD geometry
+    built = dict(zip(names, to_cartesian(zmat)))
+    ideal = {n: atoms[n]["xyz"] for n in names}
+    worst = max(
+        abs(distance(built[p], built[q]) - distance(ideal[p], ideal[q]))
+        for p in names
+        for q in names
+    )
+    if worst > 0.002:
+        problems.append("geometry deviates from CCD by %.4f A" % worst)
+    return problems
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(
@@ -538,8 +659,8 @@ def main():
     parser.add_argument(
         "residues",
         nargs="*",
-        default=RESIDUES,
-        help="three-letter CCD codes (default: all peptide builder residues)",
+        default=RESIDUES + list(CAPS),
+        help="three-letter CCD codes (default: all residues and the caps)",
     )
     parser.add_argument(
         "--output-dir",
@@ -560,15 +681,22 @@ def main():
     failed = False
     for code in (r.upper() for r in args.residues):
         path = os.path.join(args.output_dir, code + ".zmat")
+        cap = code in CAPS
         if args.check:
             zmat = read_zmatrix(path)
         else:
-            zmat = build_zmatrix(code, args.ccd_dir)
+            if cap:
+                zmat = build_cap_zmatrix(code, args.ccd_dir)
+            else:
+                zmat = build_zmatrix(code, args.ccd_dir)
             # check what will actually be read back, including rounding
             with open(path, "w") as handle:
                 handle.write(format_zmatrix(zmat))
             zmat = read_zmatrix(path)
-        problems = check_zmatrix(code, zmat, args.ccd_dir, not args.check)
+        if cap:
+            problems = check_cap_zmatrix(code, zmat, args.ccd_dir)
+        else:
+            problems = check_zmatrix(code, zmat, args.ccd_dir, not args.check)
         print("%s: %s" % (code, "ok" if not problems else "FAILED"))
         for problem in problems:
             print("    " + problem)
